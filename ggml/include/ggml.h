@@ -2293,6 +2293,11 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * q_pos);
 
+    // causal banded attention without a mask: a cell is visible to a query iff its distance >= 0; the op must have no mask
+    GGML_API void ggml_flash_attn_ext_banded_set_causal(
+            struct ggml_tensor * a,
+            bool                 causal);
+
 
     // same as ggml_flash_attn_ext, but each q slice attends to its own list of K/V rows
     // q:       [n_embd_k, n_batch, n_head,    ne3]

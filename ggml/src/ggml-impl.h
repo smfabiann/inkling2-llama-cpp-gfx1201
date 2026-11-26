@@ -184,6 +184,15 @@ static float ggml_get_op_params_f32(const struct ggml_tensor * tensor, uint32_t 
 // - GGML_OP_FLASH_ATTN_EXT_BANDED
 //   0..2 - scale, max_bias, logit_softcap (f32)
 //   3    - acc
+//   6    - kv_rot (i32)
+//   7    - causal without mask (i32)
+#define GGML_FLASH_ATTN_EXT_BANDED_CAUSAL_PARAM 7
+
+static inline bool ggml_flash_attn_ext_banded_is_causal(const struct ggml_tensor * tensor) {
+    return tensor->op == GGML_OP_FLASH_ATTN_EXT_BANDED &&
+           ggml_get_op_params_i32(tensor, GGML_FLASH_ATTN_EXT_BANDED_CAUSAL_PARAM) != 0;
+}
+
 static void ggml_set_op_params_i32(struct ggml_tensor * tensor, uint32_t i, int32_t value) {
     assert(i < GGML_MAX_OP_PARAMS / sizeof(int32_t));
     ((int32_t *)(tensor->op_params))[i] = value;

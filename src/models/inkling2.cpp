@@ -403,6 +403,14 @@ static bool inkling2_banded_decode_enabled() {
     return enabled;
 }
 
+static bool inkling2_banded_causal_enabled() {
+    static const bool enabled = [] {
+        const char * env = std::getenv("LLAMA_INKLING_BANDED_CAUSAL");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
     const auto * cache = swa ? attn->mctx->get_swa() : attn->mctx->get_base();
     const int64_t hd = hparams.n_embd_head_k(il);
@@ -432,11 +440,15 @@ bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
     const int64_t pn  = inp->kv_rot_banded[swa] ? 256 : 1;
     ggml_tensor * pk = ggml_new_tensor_4d(ctx0, cache->type_k(), hd, pn, nkv, 1);
     ggml_tensor * pv = ggml_new_tensor_4d(ctx0, cache->type_v(), hd, pn, nkv, 1);
-    ggml_tensor * pm = inp->banded_decode ? nullptr : ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, pn, 1, 1, 1);
+    const bool causal = !swa && !inp->banded_decode && cparams.n_seq_max == 1 && cparams.causal_attn && inkling2_banded_causal_enabled();
+    ggml_tensor * pm = (inp->banded_decode || causal) ? nullptr : ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, pn, 1, 1, 1);
     ggml_tensor * pr = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, nh, 1, 1);
     ggml_tensor * op = ggml_flash_attn_ext_banded(ctx0, pq, pk, pv, pm, pr, 1.0f, 1);
     if (inp->kv_rot_banded[swa]) {
         ggml_flash_attn_ext_banded_set_kv_rot(op, 1);
+    }
+    if (causal) {
+        ggml_flash_attn_ext_banded_set_causal(op, true);
     }
     if (inp->banded_decode) {
         ggml_flash_attn_ext_banded_add_pos(op, ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1));
@@ -664,9 +676,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 v_fa = ggml_permute(ctx0, ggml_view_4d(ctx0, v_all, v_all->ne[0], v_all->ne[1], n_kv_b, v_all->ne[3],
                         v_all->nb[1], v_all->nb[2], v_all->nb[3], 0), 0, 2, 1, 3);
             }
-            ggml_tensor * mask = is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw;
+            const bool causal = !is_swa && !inp->banded_decode && cparams.n_seq_max == 1 && cparams.causal_attn && n_tokens <= 65535 && inkling2_banded_causal_enabled();
             ggml_tensor * m = nullptr;
-            if (!(inp->banded_decode && !is_swa)) {
+            if (!(inp->banded_decode && !is_swa) && !causal) {
+                ggml_tensor * mask = is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw;
                 // one banded mask per graph and cache: each layer's own view would be a separate scheduler input copy
                 ggml_tensor *& mb = mask_banded[is_swa];
                 if (!mb) {
@@ -686,6 +699,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             cur = ggml_flash_attn_ext_banded(ctx0, q_fa, k_fa, v_fa, m, rel_b, 1.0f/sqrtf(n_embd_head), rel_b->ne[0]);
             if (inp->kv_rot_banded[is_swa]) {
                 ggml_flash_attn_ext_banded_set_kv_rot(cur, inp->kv_rot_banded[is_swa]);
+            }
+            if (causal) {
+                ggml_flash_attn_ext_banded_set_causal(cur, true);
             }
             ggml_flash_attn_ext_add_sinks(cur, ggml_reshape_3d(ctx0, sinks, n_head, n_tokens, 1));
             if (inp->banded_decode && !is_swa) {

@@ -686,7 +686,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     } else {
         // the sparse mask values are gathered per element, always load them synchronously
         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
-        if (ncols2 > 1 || mask_h) {
+        if (mask_h) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
                 (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices);
         }
@@ -805,7 +805,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     const int64_t kv_idx = int64_t(k_VKQ_0) + i;
                     const int64_t kv_log = kv_idx >= rel_rot ? kv_idx - rel_rot : kv_idx - rel_rot + ne11;
                     const int64_t dist   = q_idx + (int64_t(ne11) - ne01.z) - kv_log;
-                    if (q_idx < ne01.z && head_q0 + c < ne02 && kv_idx < ne11 &&
+                    if (!mask_h && (dist < 0 || (rel_rot > 0 && kv_idx >= rel_rot))) {
+                        KQ_C[i00/(np*T_C_KQ::I)].x[l] = -INFINITY;
+                    } else if (q_idx < ne01.z && head_q0 + c < ne02 && kv_idx < ne11 &&
                             dist >= 0 && dist < rel_extent) {
                         KQ_C[i00/(np*T_C_KQ::I)].x[l] +=
                             rel_f[(q_idx*ne02 + head_q0 + c)*rel_extent + dist];
@@ -813,7 +815,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 }
             }
         }
-        if (ncols2 > 1 || mask_h) {
+        if (mask_h) {
 #pragma unroll
             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::I) {
                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::I;
@@ -889,7 +891,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     const int64_t kv_idx = int64_t(k_VKQ_0) + i;
                     const int64_t kv_log = kv_idx >= rel_rot ? kv_idx - rel_rot : kv_idx - rel_rot + ne11;
                     const int64_t dist   = q_idx + (int64_t(ne11) - ne01.z) - kv_log;
-                    if (q_idx < ne01.z && head_q0 + c < ne02 && kv_idx < ne11 &&
+                    if (!mask_h && (dist < 0 || (rel_rot > 0 && kv_idx >= rel_rot))) {
+                        KQ_C[i00/(np*T_C_KQ::J)].x[l] = -INFINITY;
+                    } else if (q_idx < ne01.z && head_q0 + c < ne02 && kv_idx < ne11 &&
                             dist >= 0 && dist < rel_extent) {
                         KQ_C[i00/(np*T_C_KQ::J)].x[l] +=
                             rel_f[(q_idx*ne02 + head_q0 + c)*rel_extent + dist];
@@ -897,7 +901,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 }
             }
         }
-        if (ncols2 > 1 || mask_h) {
+        if (mask_h) {
 #pragma unroll
             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
@@ -1083,7 +1087,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         cp_async_wait_all();
         __syncthreads();
         if (!last_iter) {
-            if (ncols2 > 1 || mask_h) {
+            if (mask_h) {
                 flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
                     (mask_h, tile_mask, stride_mask, kb0_next*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
             }
@@ -1513,7 +1517,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         constexpr bool use_cp_async = true;
         constexpr bool oob_check    = false;
         constexpr int  k_VKQ_sup    = nbatch_fa;
-        if (ncols2 > 1 || mask_h) {
+        if (mask_h) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
                 (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
         }
@@ -2146,7 +2150,7 @@ static __global__ void flash_attn_ext_f16(
 
         const float2 * Q_f2   = (const float2 *) (Q + nb03*sequence + nb02*zt_Q);
         const half2  * K_h2   = (const half2  *) (K + nb13*sequence + nb12*z_KV);
-        const half   * mask_h = ncols2 == 1 && !mask ? nullptr :
+        const half   * mask_h = !mask ? nullptr :
             (const half *) (mask + nb33*(sequence % ne33) + nb32*(zt_Q % ne32));
         float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
@@ -2166,6 +2170,11 @@ static __global__ void flash_attn_ext_f16(
             kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
         } else if (KV_max && !rotate) {
             kb0_stop = min(kb0_stop, KV_max[sequence*iter_j + jt] / nbatch_fa);
+        } else if (banded_bias && !mask && !rotate) {
+            const int n_real  = rel_rot > 0 ? rel_rot : ne11;
+            const int last_q  = min((jt + 1)*ncols1, int(ne01.z)) - 1;
+            const int last_kv = min(n_real - 1, last_q + (n_real - int(ne01.z)));
+            kb0_stop = min(kb0_stop, max(kb0_start + 1, last_kv < 0 ? 1 : (last_kv / nbatch_fa) + 1));
         }
         const int kb0_max = rotate && KV_max ? KV_max[sequence*iter_j + jt] / nbatch_fa : iter_k;
         const int kb0_rot = rotate ? (kbc - kbc_tile) % iter_k : kb0_start;
@@ -2204,7 +2213,7 @@ static __global__ void flash_attn_ext_f16(
 
     const float2 * Q_f2   = (const float2 *) (Q + nb03*sequence + nb02*zt_Q);
     const half2  * K_h2   = (const half2  *) (K + nb13*sequence + nb12*z_KV);
-    const half   * mask_h = ncols2 == 1 && !mask ? nullptr :
+    const half   * mask_h = !mask ? nullptr :
         (const half *) (mask + nb33*(sequence % ne33) + nb32*(zt_Q % ne32));
     float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
@@ -2223,6 +2232,11 @@ static __global__ void flash_attn_ext_f16(
         kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
     } else if (KV_max && !rotate) {
         kb0_stop = min(kb0_stop, KV_max[sequence*iter_j + jt] / nbatch_fa);
+    } else if (banded_bias && !mask && !rotate) {
+        const int n_real  = rel_rot > 0 ? rel_rot : ne11;
+        const int last_q  = min((jt + 1)*ncols1, int(ne01.z)) - 1;
+        const int last_kv = min(n_real - 1, last_q + (n_real - int(ne01.z)));
+        kb0_stop = min(kb0_stop, max(kb0_start + 1, last_kv < 0 ? 1 : (last_kv / nbatch_fa) + 1));
     }
     const int kb0_max = rotate && KV_max ? KV_max[sequence*iter_j + jt] / nbatch_fa : iter_k;
     const int kb0_rot = rotate ? (kbc - kbc_tile) % iter_k : kb0_start;

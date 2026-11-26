@@ -66,7 +66,8 @@ static __global__ void flash_attn_ext_banded_f32(
         uint64_t r_nb1,
         uint64_t r_nb2,
         uint64_t r_nb3,
-        int64_t rel_ne3) {
+        int64_t rel_ne3,
+        const int causal) {
     constexpr int values_per_lane = D / WARP_SIZE;
     static_assert(D == 64 || D == 128, "banded FA supports head dimensions 64 and 128");
     static_assert(D % WARP_SIZE == 0, "head dimension must be divisible by warp size");
@@ -98,6 +99,9 @@ static __global__ void flash_attn_ext_banded_f32(
     const int64_t q_offset = n_kv - n_q;
 
     for (int64_t ik = 0; ik < n_kv; ++ik) {
+        if (causal && (iq + q_offset - ik) < 0) {
+            continue;
+        }
         if (mask && __half2float(*(const half *) (mask + uint64_t(ik)*sizeof(half) +
                 uint64_t(iq)*m_nb1 + uint64_t(ih % mask_ne2)*m_nb2 +
                 uint64_t(ib % mask_ne3)*m_nb3)) == -INFINITY) {
@@ -218,7 +222,8 @@ static __global__ void flash_attn_ext_banded_f32_split(
         uint64_t r_nb1,
         uint64_t r_nb2,
         uint64_t r_nb3,
-        int64_t rel_ne3) {
+        int64_t rel_ne3,
+        const int causal) {
     constexpr int values_per_lane = D / WARP_SIZE;
     static_assert(D == 64 || D == 128, "banded FA supports head dimensions 64 and 128");
 
@@ -248,6 +253,9 @@ static __global__ void flash_attn_ext_banded_f32_split(
     const int64_t ik1 = ik0 + chunk < n_kv ? ik0 + chunk : n_kv;
 
     for (int64_t ik = ik0 + warp; ik < ik1; ik += NW) {
+        if (causal && (iq + q_offset - ik) < 0) {
+            continue;
+        }
         if (mask && __half2float(*(const half *) (mask + uint64_t(ik)*sizeof(half) +
                 uint64_t(iq)*m_nb1 + uint64_t(ih % mask_ne2)*m_nb2 +
                 uint64_t(ib % mask_ne3)*m_nb3)) == -INFINITY) {
@@ -1010,6 +1018,9 @@ bool ggml_cuda_flash_attn_ext_banded_supported(int device, const ggml_tensor * d
     }
     const ggml_tensor * sinks = dst->src[4];
     if (sinks && (sinks->type != GGML_TYPE_F32 || sinks->nb[0] != sizeof(float))) {
+        return false;
+    }
+    if (ggml_flash_attn_ext_banded_is_causal(dst) && (m != nullptr || q->ne[1]*q->ne[3] > 65535)) {
         return false;
     }
     return !m || (m->type == GGML_TYPE_F16 && ggml_is_contiguous(m) &&
@@ -1793,6 +1804,7 @@ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tenso
             const dim3 mblocks((n_rows + merge_warps - 1)/merge_warps, 1, 1);
             const dim3 mthreads(merge_warps*WARP_SIZE, 1, 1);
             cudaStream_t stream = ctx.stream();
+            const int causal = ggml_flash_attn_ext_banded_is_causal(dst) ? 1 : 0;
 #define LAUNCH_SPLIT(DD) \
             flash_attn_ext_banded_f32_split<DD, split_warps><<<sblocks, sthreads, 0, stream>>>( \
                 (const char *) q->data, (const char *) k->data, (const char *) v->data, \
@@ -1802,7 +1814,7 @@ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tenso
                 q->nb[1], q->nb[2], q->nb[3], k->nb[0], k->nb[1], k->nb[2], k->nb[3], \
                 v->nb[0], v->nb[1], v->nb[2], v->nb[3], \
                 m ? m->nb[1] : 0, m ? m->nb[2] : 0, m ? m->nb[3] : 0, \
-                rel->nb[0], rel->nb[1], rel->nb[2], rel->nb[3], rel->ne[3]); \
+                rel->nb[0], rel->nb[1], rel->nb[2], rel->nb[3], rel->ne[3], causal); \
             flash_attn_ext_banded_f32_merge<DD><<<mblocks, mthreads, 0, stream>>>( \
                 part.get(), (float *) dst->data, n_rows, q->ne[2], q->ne[1], n_chunks, \
                 sinks ? (const float *) sinks->data : nullptr, \
@@ -1835,7 +1847,8 @@ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tenso
         sinks ? (const float *) sinks->data : nullptr, \
         sinks && sinks->ne[1] > 1 ? int64_t(sinks->nb[1] / sizeof(float)) : 0, \
         sinks && sinks->ne[2] > 1 ? int64_t(sinks->nb[2] / sizeof(float)) : 0, \
-        rel->nb[0], rel->nb[1], rel->nb[2], rel->nb[3], rel->ne[3])
+        rel->nb[0], rel->nb[1], rel->nb[2], rel->nb[3], rel->ne[3], \
+        ggml_flash_attn_ext_banded_is_causal(dst) ? 1 : 0)
 
     if (q->ne[0] == 64) {
         LAUNCH_BANDED(64);

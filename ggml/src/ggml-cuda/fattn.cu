@@ -216,7 +216,8 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
     // a mask with a head dimension is not shared by the Q heads of a K/V head
-    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+    const bool mask_ok = mask ? mask->ne[2] == 1 : ggml_flash_attn_ext_banded_is_causal(dst);
+    bool use_gqa_opt = mask_ok && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -636,11 +637,12 @@ bool ggml_cuda_flash_attn_ext_banded_use_mma(const int device, const ggml_tensor
     // the WMMA kernel has device code only for ncols2 >= 2, i.e. when the GQA optimization applies
     const ggml_tensor * mask = dst->src[3];
     const int64_t n_kv = dst->src[5] ? dst->src[5]->ne[0] : K->ne[1];
-    if (!mask || mask->ne[2] != 1 || n_kv % FATTN_KQ_STRIDE != 0 || Q->ne[2] / K->ne[2] < 2) {
+    const bool causal = ggml_flash_attn_ext_banded_is_causal(dst);
+    if ((!mask && !causal) || (mask && mask->ne[2] != 1) || n_kv % FATTN_KQ_STRIDE != 0 || Q->ne[2] / K->ne[2] < 2) {
         return false;
     }
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (ggml_is_quantized(t->type)) {
+        if (!t || ggml_is_quantized(t->type)) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -678,7 +680,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // The effective batch size for the kernel can be increased by gqa_ratio.
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
     //     or if the KV cache is not padded,
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+    const bool mask_ok = mask ? mask->ne[2] == 1 : ggml_flash_attn_ext_banded_is_causal(dst);
+    bool gqa_opt_applies = gqa_ratio >= 2 && mask_ok && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
