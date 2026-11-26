@@ -100,3 +100,27 @@ KV_TYPE=q4_0 ./Start-Inkling2-Mini.sh
 # Optional speculative decoding with dspark
 USE_DRAFT=1 ./Start-Inkling2-Mini.sh
 ```
+
+---
+
+## Branch `inkling2-gfx1201-ista-iq3s` — Upstream Ports & ISTA-DASLab IQ3_S Tuning
+
+### Engine Updates Ported
+
+1. **`ggml-org#32943` (`51ab45e3c`):** Fused MoE top-k + `exp_probs_b` (`norm_bias`) addition in `topk-moe.cuh` / `topk-moe.cu` / `ggml-cuda.cu`.
+2. **`unslothai#447` (`origin/pr-447`):** Fast AVX2+FMA `expf4` dist softmax sampler in `src/llama-sampler.cpp` (verified bit-identical vs scalar path under `LLAMA_SAMPLER_DISABLE_FAST_DIST=1`).
+3. **`ggml-org#33006` (`caea914e9`):** Non-contiguous `concat` `gridDim` y/z loop fix in `ggml/src/ggml-cuda/concat.cu`.
+4. **`ggml-org#33044` (`f8b7ed525`):** `mmf.cuh` `int64_t` offsets (verified already present).
+5. **`unslothai#429` (`origin/pr-429`):** `--cache-ram auto` host prompt-cache budget sizing (`~5936–5962 MiB` on `30948 MiB` RAM).
+6. **Causal mask-free banded FlashAttention:** Skips materializing `self_attn_mask.raw` on causal `n_seq_max == 1` non-SWA global banded layers (`LLAMA_INKLING_BANDED_CAUSAL=1` default) across `fattn.cu`, `fattn-mma-f16.cuh` (plus future/padded `kb0_stop` tile skipping), `fattn-banded.cu`, and `src/models/inkling2.cpp`, saving **128 MiB VRAM + 128 MiB host RAM** at `-ub 256` (`1237.62 -> 1109.62 MiB` compute buffer) and **256 MiB VRAM + 256 MiB host RAM** at `-ub 512` (`1451.31 -> 1195.31 MiB`).
+
+### Final Head-to-Head Results (256k Context, `-ub 256`, Updated Engine)
+
+| Setup | CPU Offload | KV Cache | `pp512` / `pp2048` | `tg128` (`llama-bench`) | `llama-server` `temp=1.0` Decode | 39k Prefill / Decode | Idle / Post-39k Free VRAM |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `Start-Inkling2-Mini-256k-Q4.sh` (`UD-Q4_K_M`) | 4.67 blocks | `q4_0` | `719.15` / `714.64` | `45.26 t/s` | `43.98 t/s` avg | `526.66` / `40.63 t/s` | `648` / `571 MiB` |
+| `Uncensored-AD-Q4_K` | 5.5 blocks | `q4_0` | `852.79` / `931.52` | `39.57 t/s` | `38.51 t/s` avg | `581.73` / `35.97 t/s` | `505` / `430 MiB` |
+| **`Start-Inkling2-Mini-ISTA-256k-Q8.sh` (`ISTA-DASLab IQ3_S`)** | **0 (100% GPU)** | **`q8_0`** | **`1342.52` / `1311.74`** | **`59.01 t/s`** | **`57.40 t/s` avg** | **`1072.48` / `52.05 t/s`** | **`391` / `305 MiB`** |
+
+`Start-Inkling2-Mini-ISTA-256k-Q8.sh` defaults to `KV_TYPE=q8_0`, `UBATCH_SIZE=256`, `CACHE_RAM=auto`, `DISABLE_HIP_GRAPHS=1`, and `0` CPU offload (`UBATCH_SIZE=512` is available via env override for `~1627 t/s` prefill at `~134 MiB` post-65k free VRAM).
+
