@@ -18,6 +18,12 @@ CACHE_RAM="${CACHE_RAM:-auto}"
 DISABLE_HIP_GRAPHS="${DISABLE_HIP_GRAPHS:-1}"
 # Empty by default = 0 CPU offload (100% GPU); e.g. OT_PATTERN='blk\.0\.ffn_.*exps\.=CPU' if offloading is ever needed
 OT_PATTERN="${OT_PATTERN:-}"
+# Uncensored LoRA adapter (98 tensors / 49 abliteration sites, ~41 MiB VRAM); adjust LORA_SCALE or set LORA="" / LORA=none to disable
+LORA="${LORA-/home/fabi/models/Inkling-2-Mini-GGUF/ISTA-DASLab/Inkling-2-Mini-Uncensored-LoRA.gguf}"
+LORA_SCALE="${LORA_SCALE:-1.0}"
+if [ "$LORA" = "none" ] || [ "$LORA" = "0" ]; then
+  LORA=""
+fi
 
 if [ "$DISABLE_HIP_GRAPHS" = "1" ]; then
   export GGML_CUDA_DISABLE_GRAPHS=1
@@ -27,8 +33,16 @@ EXTRA_ARGS=()
 if [ -n "$OT_PATTERN" ]; then
   EXTRA_ARGS+=(-ot "$OT_PATTERN")
 fi
+if [ -n "$LORA" ]; then
+  EXTRA_ARGS+=(--lora-scaled "${LORA}:${LORA_SCALE}")
+fi
 
-echo "Starting ISTA-DASLab Inkling-2-Mini IQ3_S 256k (${KV_TYPE} KV) on http://${HOST}:${PORT} (ctx=${CONTEXT_SIZE}, ub=${UBATCH_SIZE}, graphs_disabled=${DISABLE_HIP_GRAPHS}, cache_ram=${CACHE_RAM}, OT=${OT_PATTERN:-none})..."
+LORA_LABEL="none"
+if [ -n "$LORA" ]; then
+  LORA_LABEL="$(basename "$LORA"):${LORA_SCALE}"
+fi
+
+echo "Starting ISTA-DASLab Inkling-2-Mini IQ3_S 256k (${KV_TYPE} KV) on http://${HOST}:${PORT} (ctx=${CONTEXT_SIZE}, ub=${UBATCH_SIZE}, graphs_disabled=${DISABLE_HIP_GRAPHS}, cache_ram=${CACHE_RAM}, OT=${OT_PATTERN:-none}, lora=${LORA_LABEL})..."
 
 exec "$LLAMA_SERVER" \
   --model "$MODEL" \

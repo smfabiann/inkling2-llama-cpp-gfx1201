@@ -122,5 +122,7 @@ USE_DRAFT=1 ./Start-Inkling2-Mini.sh
 | `Uncensored-AD-Q4_K` | 5.5 blocks | `q4_0` | `852.79` / `931.52` | `39.57 t/s` | `38.51 t/s` avg | `581.73` / `35.97 t/s` | `505` / `430 MiB` |
 | **`Start-Inkling2-Mini-ISTA-256k-Q8.sh` (`ISTA-DASLab IQ3_S`)** | **0 (100% GPU)** | **`q8_0`** | **`1342.52` / `1311.74`** | **`59.01 t/s`** | **`57.40 t/s` avg** | **`1072.48` / `52.05 t/s`** | **`391` / `305 MiB`** |
 
-`Start-Inkling2-Mini-ISTA-256k-Q8.sh` defaults to `KV_TYPE=q8_0`, `UBATCH_SIZE=256`, `CACHE_RAM=auto`, `DISABLE_HIP_GRAPHS=1`, and `0` CPU offload (`UBATCH_SIZE=512` is available via env override for `~1627 t/s` prefill at `~134 MiB` post-65k free VRAM).
+`Start-Inkling2-Mini-ISTA-256k-Q8.sh` defaults to `KV_TYPE=q8_0`, `UBATCH_SIZE=256`, `CACHE_RAM=auto`, `DISABLE_HIP_GRAPHS=1`, `0` CPU offload, and `LORA=/home/fabi/models/Inkling-2-Mini-GGUF/ISTA-DASLab/Inkling-2-Mini-Uncensored-LoRA.gguf` (`LORA_SCALE=1.0`; `UBATCH_SIZE=512` is available for `~1627 t/s` prefill at `~134 MiB` post-65k free VRAM):
+
+- **Default Uncensored LoRA (`Inkling-2-Mini-Uncensored-LoRA.gguf`):** Loads all `98/98` rank-1 abliteration tensors (`40.99 MiB` on `ROCm0` + `0.78 MiB` on `ROCm_Host`, `348 MiB` idle / `260 MiB` post-5k free VRAM) with zero tensor mismatch errors. Live server test (`-ub 256`, `q8_0` KV): `41.91 t/s` (`temp=1.0`), `941.32 t/s` 5k prefill / `40.94 t/s` decode, 5k needle PASS (vs `57.12 t/s` decode / `1181.16 t/s` 5k prefill with `LORA=""` disabled). Override scale via `LORA_SCALE=...` or disable via `LORA=""` / `LORA=none`.
 
