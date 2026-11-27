@@ -2597,6 +2597,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
+    if (ggml_cuda_should_use_mm_rank1(src0, src1, nullptr, dst)) {
+        ggml_cuda_mul_mat_rank1(ctx, src0, src1, nullptr, dst);
+        return;
+    }
+
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
     const bool f32_pedantic = src0->type == GGML_TYPE_F32 &&
@@ -2661,6 +2666,23 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return true;
     }
 
+    if (ggml_cuda_should_use_mm_rank1(src0, src1, dst->src[2], dst)) {
+        return false;
+    }
+
+    if (!ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_F8_E4M3 && GGML_CUDA_CC_IS_AMD(cc) && src0->ne[0] % 2 == 0) {
+        if (dst->ne[2] <= MMVF_MAX_BATCH_SIZE) {
+            return false;
+        }
+        const size_t ts0 = ggml_type_size(src0->type);
+        const size_t ts1 = ggml_type_size(src1->type);
+        if ((src0->ne[0] <= 16 || src0->ne[1] <= 16) && dst->ne[2] <= 65535 &&
+                src0->nb[0] == ts0 && (src0->nb[1] / ts0) % 2 == 0 && (src1->nb[2] / ts1) % 2 == 0 &&
+                ggml_cuda_is_aligned(src0, 2*ts0)) {
+            return false;
+        }
+    }
+
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
         if (ggml_is_quantized(src0->type)) {
             if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
@@ -2706,6 +2728,22 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        if (ggml_cuda_should_use_mm_rank1(src0, src1, ids, dst)) {
+            ggml_cuda_mul_mat_rank1(ctx, src0, src1, ids, dst);
+            return;
+        }
+
+        if (!ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_F8_E4M3 && GGML_CUDA_CC_IS_AMD(cc) && ne00 % 2 == 0 &&
+                (ne00 <= 16 || ne01 <= 16) && ne2 <= 65535 && ne2 > MMVF_MAX_BATCH_SIZE) {
+            const size_t ts0 = ggml_type_size(src0->type);
+            const size_t ts1 = ggml_type_size(src1->type);
+            if (src0->nb[0] == ts0 && (src0->nb[1] / ts0) % 2 == 0 && (src1->nb[2] / ts1) % 2 == 0 &&
+                    ggml_cuda_is_aligned(src0, 2*ts0)) {
+                ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
+                return;
+            }
+        }
+
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, cc);
 

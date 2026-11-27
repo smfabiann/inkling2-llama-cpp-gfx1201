@@ -710,7 +710,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const size_t ts_src1 = ggml_type_size(src1->type);
     const size_t ts_dst  = ggml_type_size(dst->type);
 
-    GGML_ASSERT(!ids || ne12 <= MMVF_MAX_BATCH_SIZE);
+    GGML_ASSERT(!ids || ne12 <= MMVF_MAX_BATCH_SIZE || ((ne00 <= 16 || ne01 <= 16) && ne12 <= 65535));
     GGML_ASSERT(ne13 == ne3);
 
     GGML_ASSERT(        nb00       == ts_src0);
@@ -989,5 +989,137 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size, 
             return ne11 <= MMVF_MAX_BATCH_SIZE;
         default:
             return false;
+    }
+}
+
+template <typename T>
+static __global__ void mul_mat_rank1_kernel(
+        const T * __restrict__ src0, const float * __restrict__ src1, float * __restrict__ dst,
+        const int64_t ne0, const int64_t ne2,
+        const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t s11, const int64_t s12, const int64_t s13,
+        const int64_t s1,  const int64_t s2,  const int64_t s3,
+        const int64_t r2,  const int64_t r3) {
+    const int64_t i0 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i0 >= ne0) {
+        return;
+    }
+    const int64_t i1  = blockIdx.y;
+    const int64_t i23 = blockIdx.z;
+    const int64_t i2  = i23 % ne2;
+    const int64_t i3  = i23 / ne2;
+    const int64_t i02 = i2 / r2;
+    const int64_t i03 = i3 / r3;
+
+    const float w = ggml_cuda_cast<float>(src0[i0 * s01 + i02 * s02 + i03 * s03]);
+    const float x = src1[i1 * s11 + i2 * s12 + i3 * s13];
+    dst[i0 + i1 * s1 + i2 * s2 + i3 * s3] = w * x;
+}
+
+template <typename T>
+static __global__ void mul_mat_id_rank1_kernel(
+        const T * __restrict__ src0, const float * __restrict__ src1, const int32_t * __restrict__ ids, float * __restrict__ dst,
+        const int64_t ne0, const int64_t ne11,
+        const int64_t s01, const int64_t s02,
+        const int64_t s11, const int64_t s12,
+        const int64_t s1,  const int64_t s2,
+        const int64_t ids_s1) {
+    const int64_t i0 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i0 >= ne0) {
+        return;
+    }
+    const int64_t i1  = blockIdx.y;
+    const int64_t i2  = blockIdx.z;
+    const int32_t i02 = ids[i1 + i2 * ids_s1];
+    const int64_t i11 = i1 % ne11;
+
+    const float w = ggml_cuda_cast<float>(src0[i0 * s01 + int64_t(i02) * s02]);
+    const float x = src1[i11 * s11 + i2 * s12];
+    dst[i0 + i1 * s1 + i2 * s2] = w * x;
+}
+
+template <typename T>
+static void launch_mul_mat_rank1_typed(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    GGML_TENSOR_BINARY_OP_LOCALS;
+
+    const size_t ts0 = ggml_type_size(src0->type);
+    const size_t ts1 = ggml_type_size(src1->type);
+    const size_t tsd = ggml_type_size(dst->type);
+
+    const int64_t s01 = src0->nb[1] / ts0;
+    const int64_t s02 = src0->nb[2] / ts0;
+    const int64_t s03 = src0->nb[3] / ts0;
+    const int64_t s11 = src1->nb[1] / ts1;
+    const int64_t s12 = src1->nb[2] / ts1;
+    const int64_t s13 = src1->nb[3] / ts1;
+    const int64_t s1  =  dst->nb[1] / tsd;
+    const int64_t s2  =  dst->nb[2] / tsd;
+    const int64_t s3  =  dst->nb[3] / tsd;
+
+    constexpr int block_x = 256;
+    const dim3 block_dims(block_x, 1, 1);
+
+    if (ids) {
+        const int64_t ids_s1 = ids->nb[1] / ggml_type_size(ids->type);
+        const dim3 grid_dims((ne0 + block_x - 1) / block_x, ne1, ne2);
+        mul_mat_id_rank1_kernel<T><<<grid_dims, block_dims, 0, ctx.stream()>>>(
+            (const T *) src0->data, (const float *) src1->data, (const int32_t *) ids->data, (float *) dst->data,
+            ne0, ne11, s01, s02, s11, s12, s1, s2, ids_s1);
+    } else {
+        const int64_t r2 = ne2 / ne02;
+        const int64_t r3 = ne3 / ne03;
+        const dim3 grid_dims((ne0 + block_x - 1) / block_x, ne1, ne2 * ne3);
+        mul_mat_rank1_kernel<T><<<grid_dims, block_dims, 0, ctx.stream()>>>(
+            (const T *) src0->data, (const float *) src1->data, (float *) dst->data,
+            ne0, ne2, s01, s02, s03, s11, s12, s13, s1, s2, s3, r2, r3);
+    }
+}
+
+bool ggml_cuda_should_use_mm_rank1(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
+    static const bool disabled = []() {
+        const char * env = std::getenv("GGML_CUDA_DISABLE_MM_RANK1");
+        return env != nullptr && std::atoi(env) != 0;
+    }();
+    if (disabled) {
+        return false;
+    }
+    if (src0->ne[0] != 1 || src1->ne[0] != 1) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (ids) {
+        return ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+            dst->ne[1] <= 65535 && dst->ne[2] <= 65535 && dst->ne[3] == 1 &&
+            src0->ne[3] == 1 && src1->ne[3] == 1;
+    }
+    return dst->ne[1] <= 65535 && dst->ne[2] * dst->ne[3] <= 65535 &&
+        src1->ne[2] % src0->ne[2] == 0 && src1->ne[3] % src0->ne[3] == 0;
+}
+
+void ggml_cuda_mul_mat_rank1(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    if (dst->ne[0] == 0 || dst->ne[1] == 0 || dst->ne[2] == 0 || dst->ne[3] == 0) {
+        return;
+    }
+    switch (src0->type) {
+        case GGML_TYPE_F32:
+            launch_mul_mat_rank1_typed<float>(ctx, src0, src1, ids, dst);
+            break;
+        case GGML_TYPE_F16:
+            launch_mul_mat_rank1_typed<half>(ctx, src0, src1, ids, dst);
+            break;
+        case GGML_TYPE_BF16:
+            launch_mul_mat_rank1_typed<nv_bfloat16>(ctx, src0, src1, ids, dst);
+            break;
+        default:
+            GGML_ABORT("unsupported type: %s", ggml_type_name(src0->type));
     }
 }
