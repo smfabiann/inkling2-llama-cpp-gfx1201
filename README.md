@@ -23,6 +23,14 @@ The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal 
 
 The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
 
+> [!NOTE]
+> ### About this fork (`inkling2-gfx1201-ista-iq3s`)
+> This fork of `unslothai/llama.cpp` / `ggml-org/llama.cpp` exists to run **Inkling 2** (specifically **ISTA-DASLab `IQ3_S`** quants at **256k context with Q8 KV cache** and **rank-1 LoRA** adapters) reliably and at full speed on an **AMD Radeon RX 9070 XT (`gfx1201`, 16 GB VRAM)** under ROCm/HIP, where upstream `llama.cpp` hits LoRA OOM leaks, slow low-rank dispatch, and missing ROCm/Inkling 2 optimizations:
+>
+> - **Native rank-1 GPU LoRA kernels & AMD `mmvf` dispatch**: Adds native rank-1 `mul_mat` / `mul_mat_id` GPU kernels and low-rank AMD `mmvf` dispatch to eliminate LoRA OOM leaks and severe inference slowdowns, plus an Option 2 rank-2 padded LoRA converter and fallback script.
+> - **Performance & memory ports**: Ports `MoE` `norm_bias`, fast `dist`, `cache-ram` auto-sizing, and causal mask-free banded FlashAttention updates.
+> - **Tuned 256k Q8 launch scripts & docs**: Adds tuned launch scripts for ISTA-DASLab `IQ3_S` 256k Q8 with default LoRA support, along with benchmark and verification documentation.
+
 ## Quick start
 
 A few options to get `llama.cpp` installed on your machine:
